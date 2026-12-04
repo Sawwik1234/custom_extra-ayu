@@ -19,7 +19,7 @@ import ayu_javabridge as javabridge
 import ayu_prefs as prefs
 import ayu_state as state
 import ayu_theme as theme
-from ayu_i18n import locale, t
+from ayu_i18n import t
 import ayu_skins as skins_registry
 import ayu_themes as themes_model
 import ayu_compose as compose
@@ -30,12 +30,6 @@ KIND_LABELS = (
     (prefs.KIND_PARALLAX, "kind_parallax"),
     (prefs.KIND_PARTICLES, "kind_particles"),
     (prefs.KIND_VIDEO, "kind_video"),
-)
-
-SOURCE_LABELS = (
-    (prefs.SOURCE_BUILTIN, "source_builtin"),
-    (prefs.SOURCE_FILE, "source_file"),
-    (prefs.SOURCE_URL, "source_url"),
 )
 
 PARTICLE_LABELS = (
@@ -59,16 +53,6 @@ def _index_of(options, value: str) -> int:
     return 0
 
 
-def _value_of(options, index: Any, fallback: str) -> str:
-    try:
-        position = int(index)
-    except (TypeError, ValueError):
-        return fallback
-    if 0 <= position < len(options):
-        return options[position][0]
-    return fallback
-
-
 class Pages:
     """Builds every settings page. Holds the plugin for callbacks."""
 
@@ -76,171 +60,120 @@ class Pages:
         self.plugin = plugin
         self.prefs = plugin.prefs
 
-    # ------------------------------------------------------------------ A1
-    def page_wallpaper(self) -> List[Any]:
+    def page_home(self) -> List[Any]:
         plugin = self.plugin
-        rows: List[Any] = [compose.header(t("header_wallpaper"))]
+        skin = self.prefs.text("skin_active") or t("skins_mode_auto")
+        return [
+            self._switch("wallpaper_enabled", "wallpaper_enabled", plugin.on_wallpaper_changed),
+            compose.action(t("menu_wallpaper"), self._kind_label(), icon="msg_photos",
+                           sub_page=self.page_wallpaper),
+            compose.action(t("menu_chats"), t("per_chat_count", count=plugin.wallpaper.overrides.count()),
+                           icon="msg_chat", sub_page=self.page_per_chat),
+            compose.action(t("header_themes"), self.prefs.text("theme_active") or t("menu_custom_colors" if self.prefs.bool("theme_custom_applied") else "theme_none"),
+                           icon="msg_colors", sub_page=self.page_themes),
+            compose.action(t("header_skins"), skin if self.prefs.bool("skins_enabled") else t("off"),
+                           icon="msg_settings", sub_page=self.page_skins),
+            compose.action(t("page_performance"), icon="msg_speed", sub_page=self.page_performance),
+            compose.action(t("page_diagnostics"), icon="msg_info", sub_page=self.page_diagnostics),
+        ]
 
-        rows.append(
-            compose.switch(
-                "wallpaper_enabled",
-                t("wallpaper_enabled"),
-                self.prefs.bool("wallpaper_enabled"),
-                t("wallpaper_enabled_sub"),
-                on_change=lambda _value: plugin.on_wallpaper_changed(),
-            )
-        )
+    def _switch(self, key: str, label: str, apply: Callable, hint: Optional[str] = None) -> Any:
+        def change(value: bool) -> None:
+            self.prefs.set(key, value)
+            apply()
 
-        rows.append(
-            compose.selector(
-                "wallpaper_kind",
-                t("wallpaper_kind"),
-                _index_of(KIND_LABELS, self.prefs.text("wallpaper_kind")),
-                [t(label) for _key, label in KIND_LABELS],
-                t("wallpaper_kind_sub"),
-                on_change=lambda index: self._set_kind(index),
-            )
-        )
+        return compose.switch(key, t(label), self.prefs.bool(key), t(hint) if hint else None,
+                              on_change=change)
 
-        rows.append(compose.divider(t("wallpaper_source")))
-        rows.append(
-            compose.selector(
-                "wallpaper_source",
-                t("wallpaper_source"),
-                _index_of(SOURCE_LABELS, self.prefs.text("wallpaper_source")),
-                [t(label) for _key, label in SOURCE_LABELS],
-                t("wallpaper_source_sub"),
-                on_change=lambda index: self._set_source(index),
-            )
-        )
+    def _kind_label(self) -> str:
+        kind = self.prefs.text("wallpaper_kind")
+        return t(KIND_LABELS[_index_of(KIND_LABELS, kind)][1])
 
-        builtin_names = assets.BUILTIN_NAMES
-        rows.append(
-            compose.selector(
-                "wallpaper_builtin",
-                t("wallpaper_builtin"),
-                self._builtin_index(builtin_names),
-                builtin_names,
-                None,
-                on_change=lambda _index: plugin.on_wallpaper_changed(),
-            )
-        )
+    def page_wallpaper(self) -> List[Any]:
+        return [
+            compose.action(t("wallpaper_kind"), self._kind_label(), icon="msg_play",
+                           sub_page=self.page_animation),
+            compose.action(t("wallpaper_source"), self._source_summary(), icon="msg_photos",
+                           sub_page=self.page_source),
+            compose.action(t("menu_placement"), icon="msg_chat", sub_page=self.page_placement),
+            compose.action(t("header_look"), t("menu_look_hint"), icon="msg_settings",
+                           sub_page=self.page_look),
+        ]
 
-        rows.append(
-            compose.action(
-                t("wallpaper_reload"),
-                t("wallpaper_reload_sub"),
-                icon="msg_retry",
-                on_click=lambda _view: plugin.reload_background(),
-            )
-        )
-        rows.append(
-            compose.text_input(
-                "wallpaper_url",
-                t("wallpaper_url"),
-                self.prefs.text("wallpaper_url"),
-                t("wallpaper_url_sub"),
-                on_change=lambda value: plugin.on_url_entered(value),
-            )
-        )
+    def page_animation(self) -> List[Any]:
+        rows = []
+        active = self.prefs.text("wallpaper_kind")
+        for kind, label in KIND_LABELS:
+            rows.append(compose.action(t(label), t("menu_selected") if kind == active else None,
+                                       icon="msg_check" if kind == active else "msg_play",
+                                       on_click=lambda _view, value=kind: self._choose_kind(value)))
+        rows.append(compose.action(t("menu_particles"), icon="msg_settings", sub_page=self.page_particles))
+        return rows
 
-        rows.append(
-            compose.action(
-                t("wallpaper_pick_file"),
-                t("wallpaper_pick_file_sub"),
-                icon="msg_photos",
-                on_click=lambda _view: plugin.pick_background_file(),
-            )
-        )
+    def _choose_kind(self, kind: str) -> None:
+        local = self.plugin.wallpaper.local_path()
+        if kind == prefs.KIND_GRADIENT:
+            self.plugin.select_palette(self.prefs.text("wallpaper_builtin"))
+        elif ((kind == prefs.KIND_VIDEO and not (local and assets.is_video(local))) or
+              (kind == prefs.KIND_PARALLAX and not (local and assets.is_image(local)))):
+            self.plugin.pick_background_file()
+        else:
+            self.prefs.set("wallpaper_kind", kind, reload_settings=True)
+            self.plugin.on_wallpaper_changed()
 
-        rows.append(
-            compose.info(
-                t("wallpaper_current"),
-                self._source_summary(),
-                icon="msg_info",
-            )
-        )
+    def page_source(self) -> List[Any]:
+        plugin = self.plugin
+        rows = [
+            compose.info(t("wallpaper_current"), self._source_summary()),
+            compose.action(t("menu_palettes"), icon="msg_colors", sub_page=self.page_palettes),
+            compose.action(t("wallpaper_pick_file"), t("wallpaper_pick_file_sub"), icon="msg_photos",
+                           on_click=lambda _view: plugin.pick_background_file()),
+            compose.text_input("wallpaper_url_entry", t("wallpaper_url"), self.prefs.text("wallpaper_url"),
+                               t("menu_url_hint"), on_change=plugin.on_url_entered),
+        ]
+        path = self.prefs.text("wallpaper_file")
+        if path and files.exists(path) and self.prefs.text("wallpaper_source") != prefs.SOURCE_FILE:
+            rows.append(compose.action(t("menu_last_file"), os.path.basename(path), icon="msg_file",
+                                       on_click=lambda _view: plugin.use_cached_background(path)))
+        if self.prefs.text("wallpaper_url"):
+            rows.append(compose.action(t("menu_load_url"), icon="msg_retry",
+                                       on_click=lambda _view: plugin.on_url_entered(self.prefs.text("wallpaper_url"))))
+        return rows
 
-        rows.append(compose.divider())
-        rows.append(compose.header(t("header_look")))
+    def page_palettes(self) -> List[Any]:
+        active = self.prefs.text("wallpaper_builtin") if self.prefs.text("wallpaper_source") == prefs.SOURCE_BUILTIN else None
+        return [
+            compose.action(t(name), t("menu_selected") if name == active else None,
+                           icon="msg_check" if name == active else "msg_colors",
+                           on_click=lambda _view, palette=name: self.plugin.select_palette(palette))
+            for name in assets.BUILTIN_NAMES
+        ]
 
-        rows.append(self._number_row("wallpaper_dim", t("wallpaper_dim"), t("wallpaper_dim_sub")))
-        rows.append(self._number_row("wallpaper_tint", t("wallpaper_tint"), t("wallpaper_tint_sub")))
-        rows.append(self._number_row("wallpaper_blur", t("wallpaper_blur"), t("wallpaper_blur_sub")))
-        rows.append(self._number_row("wallpaper_speed", t("wallpaper_speed"), t("wallpaper_speed_sub")))
-        rows.append(self._number_row("wallpaper_scale", t("wallpaper_scale"), t("wallpaper_scale_sub")))
-        rows.append(self._number_row("wallpaper_offset_x", t("wallpaper_offset_x"), None))
-        rows.append(self._number_row("wallpaper_offset_y", t("wallpaper_offset_y"), None))
+    def page_placement(self) -> List[Any]:
+        apply = self.plugin.on_wallpaper_changed
+        return [
+            self._switch("wallpaper_apply_chat", "wallpaper_apply_chat", apply),
+            self._switch("wallpaper_apply_dialogs", "wallpaper_apply_dialogs", apply),
+            self._switch("wallpaper_apply_everywhere", "wallpaper_apply_everywhere", apply,
+                         "wallpaper_apply_everywhere_sub"),
+        ]
 
-        rows.append(
-            compose.switch(
-                "wallpaper_fade",
-                t("wallpaper_fade"),
-                self.prefs.bool("wallpaper_fade"),
-                t("wallpaper_fade_sub"),
-                on_change=lambda _value: plugin.on_wallpaper_changed(),
-            )
-        )
-        rows.append(
-            self._number_row(
-                "wallpaper_fade_duration",
-                t("wallpaper_fade_duration"),
-                t("wallpaper_fade_duration_sub"),
-            )
-        )
-
-        rows.append(compose.divider())
-        rows.append(
-            compose.switch(
-                "wallpaper_apply_chat",
-                t("wallpaper_apply_chat"),
-                self.prefs.bool("wallpaper_apply_chat"),
-                None,
-                on_change=lambda _value: plugin.on_wallpaper_changed(),
-            )
-        )
-        rows.append(
-            compose.switch(
-                "wallpaper_apply_dialogs",
-                t("wallpaper_apply_dialogs"),
-                self.prefs.bool("wallpaper_apply_dialogs"),
-                None,
-                on_change=lambda _value: plugin.on_wallpaper_changed(),
-            )
-        )
-        rows.append(
-            compose.switch(
-                "wallpaper_apply_everywhere",
-                t("wallpaper_apply_everywhere"),
-                self.prefs.bool("wallpaper_apply_everywhere"),
-                t("wallpaper_apply_everywhere_sub"),
-                on_change=lambda _value: plugin.on_wallpaper_changed(),
-            )
-        )
-        rows.append(
-            compose.action(
-                t("header_particles"),
-                None,
-                icon="msg_settings",
-                sub_page=self.page_particles,
-            )
-        )
+    def page_look(self) -> List[Any]:
+        rows = [
+            self._number_row(key, t(key), t(key + "_sub"))
+            for key in ("wallpaper_dim", "wallpaper_tint", "wallpaper_blur", "wallpaper_speed", "wallpaper_scale")
+        ]
+        for key in ("wallpaper_offset_x", "wallpaper_offset_y"):
+            rows.append(self._number_row(key, t(key), None))
+        rows.append(self._switch("wallpaper_fade", "wallpaper_fade", self.plugin.on_wallpaper_changed,
+                                 "wallpaper_fade_sub"))
+        rows.append(self._number_row("wallpaper_fade_duration", t("wallpaper_fade_duration"),
+                                     t("wallpaper_fade_duration_sub")))
         return rows
 
     # ------------------------------------------------------------------ A2
     def page_particles(self) -> List[Any]:
-        plugin = self.plugin
-        rows: List[Any] = [compose.header(t("header_particles"))]
-        rows.append(
-            compose.selector(
-                "particles_type",
-                t("particles_type"),
-                _index_of(PARTICLE_LABELS, self.prefs.text("particles_type")),
-                [t(label) for _key, label in PARTICLE_LABELS],
-                t("particles_type_sub"),
-                on_change=lambda index: self._set_particles_type(index),
-            )
-        )
+        rows = [self._choice("particles_type", PARTICLE_LABELS, self.plugin.on_wallpaper_changed)]
         rows.append(self._number_row("particles_count", t("particles_count"), t("particles_count_sub")))
         rows.append(self._number_row("particles_size", t("particles_size"), None))
         rows.append(self._number_row("particles_speed", t("particles_speed"), None))
@@ -259,121 +192,71 @@ class Pages:
     # ------------------------------------------------------------------ B
     def page_themes(self) -> List[Any]:
         plugin = self.plugin
+        active = self.prefs.text("theme_active")
+        rows = [
+            compose.action(t("menu_saved_themes"), active or t("theme_none"), icon="msg_colors",
+                           sub_page=self.page_theme_library),
+            compose.action(t("menu_theme_colors"), icon="msg_edit", sub_page=self.page_theme_colors),
+            compose.action(t("theme_create"), icon="msg_add", on_click=lambda _view: plugin.create_theme_from_current()),
+            compose.action(t("theme_import"), t("theme_import_sub"), icon="msg_file",
+                           on_click=lambda _view: plugin.import_theme_archive()),
+            compose.action(t("theme_reset"), icon="msg_retry", on_click=lambda _view: plugin.reset_theme()),
+        ]
+        return rows
+
+    def page_theme_library(self) -> List[Any]:
         themes = themes_model.load_all()
-        rows: List[Any] = [compose.header(t("header_themes"))]
-
         if not themes:
-            rows.append(compose.info(t("theme_list_empty"), t("theme_list_empty_sub")))
-        else:
-            names = [str(item.get("name")) for item in themes]
-            active = self.prefs.text("theme_active")
-            rows.append(
-                compose.selector(
-                    "theme_active_name",
-                    t("theme_active"),
-                    _index_of(tuple((name, name) for name in names), active),
-                    names,
-                    t("theme_active_sub"),
-                    on_change=lambda index: plugin.apply_theme_by_index(index),
-                )
-            )
-            for index, item in enumerate(themes):
-                rows.append(
-                    compose.action(
-                        str(item.get("name")),
-                        "%s · %s" % (item.get("accent"), item.get("created")),
-                        icon="msg_colors",
-                        on_click=(lambda _view, i=index: plugin.preview_theme(i)),
-                    )
-                )
+            return [compose.info(t("theme_list_empty"), t("theme_list_empty_sub"))]
+        active = self.prefs.text("theme_active")
+        rows = []
+        for index, item in enumerate(themes):
+            name = str(item["name"])
+            rows.append(compose.action(name, t("menu_selected") if name == active else item.get("accent"),
+                                       icon="msg_check" if name == active else "msg_colors",
+                                       sub_page=lambda i=index, n=name: self.page_saved_theme(i, n)))
+        return rows
 
-        rows.append(compose.divider())
-        rows.append(
-            compose.action(
-                t("theme_create"),
-                None,
-                icon="msg_add",
-                on_click=lambda _view: plugin.create_theme_from_current(),
-            )
-        )
-        rows.append(self._color_row("theme_accent", t("theme_accent"), t("theme_accent_sub")))
-        rows.append(self._color_row("theme_out_bubble", t("theme_out_bubble"), None))
-        rows.append(self._color_row("theme_in_bubble", t("theme_in_bubble"), None))
-        rows.append(self._color_row("theme_header_color", t("theme_header_color"), None))
-        rows.append(self._color_row("theme_page_color", t("theme_page_color"), None))
+    def page_saved_theme(self, index: int, name: str) -> List[Any]:
+        plugin = self.plugin
+        def run(action: Callable) -> None:
+            items = themes_model.load_all()
+            current = index if index < len(items) and items[index].get("name") == name else themes_model.find_index(items, name)
+            if current >= 0:
+                action(current)
+
+        rows = [
+            compose.action(t("theme_apply"), name, icon="msg_done",
+                           on_click=lambda _view: run(plugin.apply_theme_by_index)),
+            compose.action(t("theme_preview_header"), name, icon="msg_colors",
+                           on_click=lambda _view: run(plugin.preview_theme)),
+        ]
+        if name == self.prefs.text("theme_active"):
+            rows.append(compose.action(t("theme_delete"), name, icon="msg_delete",
+                                       on_click=lambda _view: plugin.delete_theme(name)))
+        return rows
+
+    def page_theme_colors(self) -> List[Any]:
+        rows = [self._color_row("theme_accent", t("theme_accent"), t("theme_accent_sub"))]
+        for key in ("theme_out_bubble", "theme_in_bubble", "theme_header_color", "theme_page_color"):
+            rows.append(self._color_row(key, t(key), None))
         rows.append(self._number_row("theme_bubbles_alpha", t("theme_bubbles_alpha"), None))
-
-        rows.append(
-            compose.action(
-                t("theme_apply"),
-                t("theme_apply_sub"),
-                icon="msg_done",
-                on_click=lambda _view: plugin.apply_current_theme(),
-            )
-        )
-        rows.append(
-            compose.action(
-                t("theme_import"),
-                t("theme_import_sub"),
-                icon="msg_file",
-                on_click=lambda _view: plugin.import_theme_archive(),
-            )
-        )
-        rows.append(
-            compose.action(
-                t("theme_reset"),
-                None,
-                icon="msg_retry",
-                on_click=lambda _view: plugin.reset_theme(),
-            )
-        )
-        if themes:
-            rows.append(
-                compose.action(
-                    t("theme_delete"),
-                    None,
-                    icon="msg_delete",
-                    on_click=lambda _view: plugin.delete_active_theme(),
-                )
-            )
+        rows.append(compose.action(t("theme_apply"), t("theme_apply_sub"), icon="msg_done",
+                                   on_click=lambda _view: self.plugin.apply_current_theme()))
         return rows
 
     # ------------------------------------------------------------------ C
     def page_skins(self) -> List[Any]:
         plugin = self.plugin
-        rows: List[Any] = [compose.header(t("header_skins"))]
-        rows.append(
-            compose.switch(
-                "skins_enabled",
-                t("skins_enabled"),
-                self.prefs.bool("skins_enabled"),
-                t("skins_enabled_sub"),
-                on_change=lambda _value: plugin.apply_skins(),
-            )
-        )
-        rows.append(
-            compose.selector(
-                "skins_mode",
-                t("skins_mode"),
-                _index_of(SKIN_MODE_LABELS, self.prefs.text("skins_mode")),
-                [t(label) for _key, label in SKIN_MODE_LABELS],
-                t("skins_mode_sub"),
-                on_change=lambda _index: plugin.apply_skins(),
-            )
-        )
-
-        folders = skins_registry.Registry().scan()
+        rows = [
+            self._switch("skins_enabled", "skins_enabled", plugin.apply_skins, "skins_enabled_sub"),
+            self._choice("skins_mode", SKIN_MODE_LABELS, plugin.apply_skins),
+        ]
+        folders = plugin.skins.scan()
         if folders:
-            rows.append(
-                compose.selector(
-                    "skin_active",
-                    t("skin_active"),
-                    max(0, _index_of(tuple((name, name) for name in folders), self.prefs.text("skin_active"))),
-                    folders,
-                    None,
-                    on_change=lambda index: plugin.activate_skin(index, folders),
-                )
-            )
+            rows.append(compose.action(t("skin_active"), self.prefs.text("skin_active") or t("skin_none"),
+                                       icon="msg_folder", on_click=lambda _view:
+                                       dialog_choose(t("skin_active"), folders, lambda i: plugin.activate_skin(i, folders))))
         else:
             rows.append(compose.info(t("skin_state_missing"), t("skin_import_hint")))
 
@@ -408,7 +291,11 @@ class Pages:
                 icon="msg_info",
             )
         )
-        rows.append(compose.divider())
+        rows.append(compose.action(t("menu_skin_elements"), icon="msg_info", sub_page=self.page_skin_elements))
+        return rows
+
+    def page_skin_elements(self) -> List[Any]:
+        rows = []
         for element, label in (
             (skins_registry.ELEMENT_OUT, t("skin_element_out")),
             (skins_registry.ELEMENT_IN, t("skin_element_in")),
@@ -424,36 +311,17 @@ class Pages:
         overrides = plugin.wallpaper.overrides
         rows: List[Any] = [compose.header(t("header_per_chat"))]
         items = overrides.items()
-        rows.append(compose.info(t("per_chat_count", count=len(items))))
         if not items:
-            rows.append(compose.info(t("per_chat_empty"), t("per_chat_empty_sub")))
-        else:
-            kind_labels = {key: t(label) for key, label in KIND_LABELS}
-            for dialog_key, data in items:
-                kind = str(data.get("kind") or self.prefs.text("wallpaper_kind"))
-                rows.append(
-                    compose.info(
-                        "Чат %s" % dialog_key if locale().startswith("ru") else "Chat %s" % dialog_key,
-                        "%s · %s" % (kind_labels.get(kind, kind), data.get("source", "")),
-                        icon="msg_chat",
-                    )
-                )
-                rows.append(
-                    compose.action(
-                        t("per_chat_reset_one"),
-                        None,
-                        icon="msg_delete",
-                        on_click=(lambda _view, key=dialog_key: plugin.clear_chat_override(key)),
-                    )
-                )
-            rows.append(
-                compose.action(
-                    t("per_chat_reset_all"),
-                    None,
-                    icon="msg_delete",
-                    on_click=lambda _view: plugin.clear_all_chat_overrides(),
-                )
-            )
+            rows.append(compose.info(t("per_chat_empty"), t("menu_chat_help")))
+            return rows
+        kind_labels = {key: t(label) for key, label in KIND_LABELS}
+        for dialog_key, data in items:
+            kind = str(data.get("kind") or self.prefs.text("wallpaper_kind"))
+            rows.append(compose.action(t("menu_chat", id=dialog_key), kind_labels.get(kind, kind),
+                                       icon="msg_chat", on_click=lambda _view, key=dialog_key:
+                                       plugin.on_wallpaper_menu_click({"dialog_id": key})))
+        rows.append(compose.action(t("per_chat_reset_all"), icon="msg_delete",
+                                   on_click=lambda _view: plugin.clear_all_chat_overrides()))
         return rows
 
     # ------------------------------------------------------------------ E
@@ -461,33 +329,15 @@ class Pages:
         plugin = self.plugin
         rows: List[Any] = [compose.header(t("header_perf_general"))]
         rows.append(
-            compose.switch(
-                "perf_eco",
-                t("perf_eco"),
-                self.prefs.bool("perf_eco"),
-                t("perf_eco_sub"),
-                on_change=lambda _value: plugin.apply_performance(),
-            )
+            self._switch("perf_eco", "perf_eco", plugin.apply_performance, "perf_eco_sub")
         )
         rows.append(self._number_row("perf_fps", t("perf_fps"), t("perf_fps_sub"), on_change=plugin.apply_performance))
         rows.append(self._number_row("perf_quality", t("perf_quality"), t("perf_quality_sub")))
         rows.append(
-            compose.switch(
-                "perf_pause_scroll",
-                t("perf_pause_scroll"),
-                self.prefs.bool("perf_pause_scroll"),
-                None,
-                on_change=lambda _value: plugin.apply_performance(),
-            )
+            self._switch("perf_pause_scroll", "perf_pause_scroll", plugin.apply_performance)
         )
         rows.append(
-            compose.switch(
-                "perf_pause_idle",
-                t("perf_pause_idle"),
-                self.prefs.bool("perf_pause_idle"),
-                None,
-                on_change=lambda _value: plugin.apply_performance(),
-            )
+            self._switch("perf_pause_idle", "perf_pause_idle", plugin.apply_performance)
         )
         rows.append(
             self._number_row(
@@ -498,13 +348,7 @@ class Pages:
             )
         )
         rows.append(
-            compose.switch(
-                "perf_pause_background",
-                t("perf_pause_background"),
-                self.prefs.bool("perf_pause_background"),
-                None,
-                on_change=lambda _value: plugin.apply_performance(),
-            )
+            self._switch("perf_pause_background", "perf_pause_background", plugin.apply_performance)
         )
         rows.append(
             compose.action(
@@ -624,30 +468,20 @@ class Pages:
         else:
             self.plugin.on_wallpaper_changed()
 
-    def _set_kind(self, index: Any) -> None:
-        value = _value_of(KIND_LABELS, index, prefs.KIND_GRADIENT)
-        self.prefs.set("wallpaper_kind", value)
-        self.plugin.on_wallpaper_changed()
+    def _choice(self, key: str, options: tuple, apply: Callable) -> Any:
+        labels = [t(label) for _, label in options]
+        def choose(index: int) -> None:
+            if 0 <= index < len(options):
+                self.prefs.set(key, options[index][0], reload_settings=True)
+                apply()
 
-    def _set_source(self, index: Any) -> None:
-        value = _value_of(SOURCE_LABELS, index, prefs.SOURCE_BUILTIN)
-        self.prefs.set("wallpaper_source", value)
-        self.plugin.on_wallpaper_changed()
-
-    def _set_particles_type(self, index: Any) -> None:
-        value = _value_of(PARTICLE_LABELS, index, prefs.PARTICLES_SNOW)
-        self.prefs.set("particles_type", value)
-        self.plugin.on_wallpaper_changed()
+        return compose.action(t(key), labels[_index_of(options, self.prefs.text(key))], icon="msg_list",
+                              on_click=lambda _view: dialog_choose(t(key), labels, choose))
 
     # ------------------------------------------------------------------ helpers
-    def _builtin_index(self, names: List[str]) -> int:
-        current = self.prefs.text("wallpaper_builtin")
-        try:
-            return names.index(current)
-        except ValueError:
-            return 0
-
     def _source_summary(self) -> str:
+        if self.prefs.text("wallpaper_source") == prefs.SOURCE_BUILTIN:
+            return t(self.prefs.text("wallpaper_builtin"))
         service = self.plugin.wallpaper
         path = service.local_path()
         if path:

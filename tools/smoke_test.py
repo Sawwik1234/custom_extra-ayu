@@ -388,7 +388,12 @@ def main():
         assert files.path("cache").endswith("cache")
 
     def t_prefs():
-        prefs_obj = prefs.Prefs(FakeBasePlugin())
+        host = FakeBasePlugin()
+        host.set_setting("wallpaper_builtin", 2)
+        host.set_setting("wallpaper_kind", 2)
+        prefs_obj = prefs.Prefs(host)
+        assert prefs_obj.text("wallpaper_builtin") == "ayu_neon"
+        assert prefs_obj.text("wallpaper_kind") == "particles"
         assert prefs_obj.int("perf_fps") == 30
         prefs_obj.set("perf_fps", 999)
         assert prefs_obj.int("perf_fps") == 60, prefs_obj.int("perf_fps")
@@ -429,7 +434,12 @@ def main():
         plugin.on_plugin_load()
         rows = plugin.create_settings()
         assert rows, "settings page is empty"
-        assert len(rows) > 40, "expected a rich settings page, got %d rows" % len(rows)
+        assert rows[0].kwargs["key"] == "wallpaper_enabled"
+        assert [row.kwargs["create_sub_fragment"].__name__ for row in rows[1:]] == [
+            "page_wallpaper", "page_per_chat", "page_themes", "page_skins", "page_performance", "page_diagnostics",
+        ]
+        rows[0].kwargs["on_change"](False)
+        assert not plugin.prefs.bool("wallpaper_enabled")
         plugin.apply_performance()
         plugin.on_wallpaper_changed()
         plugin.status_line()
@@ -446,18 +456,43 @@ def main():
 
         plugin = plugin_main.CustomExtraAyuPlugin()
         plugin.on_plugin_load()
-        pages = plugin.pages
-        for name in (
-            "page_wallpaper",
-            "page_particles",
-            "page_themes",
-            "page_skins",
-            "page_per_chat",
-            "page_performance",
-            "page_diagnostics",
-        ):
-            rows = getattr(pages, name)()
-            assert rows, "%s returned no rows" % name
+        themes_model.save_all([themes_model.create("Ocean")])
+        expected = {
+            "page_wallpaper", "page_per_chat", "page_themes", "page_skins", "page_performance", "page_diagnostics",
+            "page_animation", "page_source", "page_placement", "page_look", "page_particles", "page_palettes",
+            "page_theme_library", "page_theme_colors", "page_skin_elements",
+        }
+        for lang in ("ru", "en"):
+            i18n.set_locale(lang)
+            visited = set()
+            def walk(rows):
+                for row in rows:
+                    child = row.kwargs.get("create_sub_fragment")
+                    if child is not None and child.__name__ not in visited:
+                        visited.add(child.__name__)
+                        children = child()
+                        assert children, child.__name__
+                        walk(children)
+            walk(plugin.create_settings())
+            assert expected <= visited, expected - visited
+            palettes = plugin.pages.page_palettes()
+            ocean = next(row for row in palettes if row.kwargs["text"] == i18n.t("ayu_ocean"))
+            assert ocean.kwargs["text"] in ("Ocean", "Океан")
+            ocean.kwargs["on_click"](None)
+            assert plugin.prefs.text("wallpaper_builtin") == "ayu_ocean"
+            assert plugin.prefs.text("wallpaper_source") == "builtin"
+            assert plugin.prefs.text("wallpaper_kind") == "gradient"
+        plugin.prefs.set("wallpaper_dim", 62)
+        generation = plugin._media_request
+        plugin.use_cached_background("/tmp/example.mp4")
+        assert plugin.prefs.text("wallpaper_kind") == "video"
+        assert plugin.prefs.int("wallpaper_dim") == 62
+        assert plugin._media_request > generation
+        plugin._pending_pick = plugin_main.PICK_MEDIA
+        plugin._on_picker_result(types.SimpleNamespace(args=[999, -1, None]))
+        assert plugin._pending_pick == plugin_main.PICK_MEDIA
+        plugin._on_picker_result(types.SimpleNamespace(args=[plugin_main.PICK_MEDIA, 0, None]))
+        assert plugin._pending_pick is None
         plugin.on_plugin_unload()
 
     check("every settings page", t_pages)

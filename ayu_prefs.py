@@ -81,6 +81,7 @@ DEFAULTS: Dict[str, Any] = {
     "particles_color": "#FFFFFF",
     # --- themes ------------------------------------------------------------
     "theme_active": "",
+    "theme_custom_applied": False,
     "theme_index": 0,
     "theme_accent": "#7C4DFF",
     "theme_out_bubble": "#7C4DFF",
@@ -141,6 +142,22 @@ class Prefs:
             return self._cache[key]
         fallback = DEFAULTS.get(key, default)
         value = self.raw(key, fallback)
+        # Older SDK selector rows could save their list index under a string setting.
+        if isinstance(fallback, str) and type(value) is int:
+            legacy = {
+                "wallpaper_kind": (KIND_GRADIENT, KIND_PARALLAX, KIND_PARTICLES, KIND_VIDEO),
+                "wallpaper_source": (SOURCE_BUILTIN, SOURCE_FILE, SOURCE_URL),
+                "particles_type": (PARTICLES_SNOW, PARTICLES_STARS, PARTICLES_BUBBLES, PARTICLES_RAIN),
+                "skins_mode": (SKIN_AUTO, SKIN_TINT, SKIN_TEXTURE),
+            }
+            options = legacy.get(key, ())
+            if key == "wallpaper_builtin":
+                from ayu_assets import BUILTIN_NAMES
+                options = BUILTIN_NAMES
+            elif key == "skin_active":
+                from ayu_skins import Registry
+                options = Registry().scan()
+            value = options[value] if 0 <= value < len(options) else fallback
         if key in INT_BOUNDS:
             value = clamp_int(key, value)
         elif isinstance(fallback, bool):
