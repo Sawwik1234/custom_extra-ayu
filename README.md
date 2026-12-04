@@ -42,7 +42,7 @@
 
 ```bash
 python3 tools/elyx_pack.py            # → builds/custom_extra_ayu-<version>-<date>.elyx
-python3 tools/elyx_pack.py --compile  # тот же архив + байткод Python 3.11 (.pyc)
+python3.11 tools/elyx_pack.py --compile  # тот же архив + байткод Python 3.11 (.pyc)
 ```
 
 Архив кладётся в `builds/`, ставится в приложении: **exteraGram Preferences → Plugins → Установить**.

@@ -15,7 +15,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
+import marshal
 import os
 import re
 import sys
@@ -107,6 +109,8 @@ def required_paths() -> list:
 
 
 def build(output_dir: str, compile_bytecode: bool) -> str:
+    if compile_bytecode and (sys.implementation.name != "cpython" or sys.version_info[:2] != (3, 11)):
+        raise SystemExit("--compile requires CPython 3.11, the bytecode version used by Elyx")
     meta = read_metainfo()
     plugin_id = meta.get("id") or "plugin"
     version = meta.get("version") or "dev"
@@ -147,24 +151,12 @@ def build(output_dir: str, compile_bytecode: bool) -> str:
             with open(full, "rb") as handle:
                 archive.writestr(relative, handle.read())
             if compile_bytecode and relative.endswith(".py"):
-                source = open(full, "r", encoding="utf-8").read()
+                with open(full, "rb") as handle:
+                    source = handle.read()
                 code = compile(source, relative, "exec", optimize=2)
-                path = os.path.join(ROOT, relative)
-                cache = os.path.join(os.path.dirname(path), "__pycache__")
-                os.makedirs(cache, exist_ok=True)
-                pyc_name = os.path.splitext(os.path.basename(relative))[0] + ".pyc"
-                pyc_path = os.path.join(cache, pyc_name)
-                import importlib.util
-
-                with open(pyc_path, "wb") as handle:
-                    handle.write(importlib.util.MAGIC_NUMBER)
-                    handle.write(b"\0" * 12)
-                    import marshal
-
-                    marshal.dump(code, handle)
-                with open(pyc_path, "rb") as handle:
-                    archive.writestr(relative[:-3] + ".pyc", handle.read())
-                os.remove(pyc_path)
+                # PEP 552 checked-hash header followed by the marshalled code object.
+                header = importlib.util.MAGIC_NUMBER + (3).to_bytes(4, "little") + importlib.util.source_hash(source)
+                archive.writestr(relative[:-3] + ".pyc", header + marshal.dumps(code))
 
     size = os.path.getsize(archive_path)
     report = {
