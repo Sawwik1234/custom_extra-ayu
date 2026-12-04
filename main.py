@@ -34,6 +34,7 @@ import ayu_engine as engine
 import ayu_files as files
 import ayu_javabridge as javabridge
 import ayu_log as log_module
+import ayu_net as net
 import ayu_meta as meta
 import ayu_prefs as prefs_module
 import ayu_state as state
@@ -53,6 +54,10 @@ from ayu_wallpaper import WallpaperService
 
 
 _log = _get_logger("main")
+
+PICK_MEDIA = 4211
+PICK_SKIN = 4212
+PICK_THEME = 4213
 
 
 def _dialog_title(context: Optional[Dict[str, Any]]) -> str:
@@ -114,9 +119,9 @@ class CustomExtraAyuPlugin(BasePlugin):
         self.pages = Pages(self)
 
         self._menu_ids: List[str] = []
-        self._await_import: Optional[str] = None
-        self._await_picked_file = False
-        self._pending_theme_index: int = -1
+        self._pending_pick = None
+        self._media_request = getattr(self, "_media_request", 0) + 1
+        self._picker_unhook = None
 
         with _log.timed("wallpaper load"):
             self.wallpaper.load()
@@ -143,6 +148,8 @@ class CustomExtraAyuPlugin(BasePlugin):
         _log.debug("hook bindings: %s", javabridge.bindings())
 
     def on_plugin_unload(self) -> None:
+        self._pending_pick = None
+        self._media_request += 1
         _log.info("unloading, %d log record(s) buffered", log_module.count())
         try:
             engine.shutdown()
@@ -190,37 +197,12 @@ class CustomExtraAyuPlugin(BasePlugin):
 
     # -- settings -----------------------------------------------------------
     def create_settings(self) -> List[Any]:
-        rows: List[Any] = []
         try:
-            rows.extend(self.pages.page_wallpaper())
-            rows.append(compose.divider())
-            rows.extend(self.pages.page_themes())
-            rows.append(compose.divider())
-            rows.extend(self.pages.page_skins())
-            rows.append(compose.divider())
-            rows.extend(self.pages.page_per_chat())
-            rows.append(compose.divider())
-            rows.append(
-                compose.action(
-                    t("page_performance"),
-                    None,
-                    icon="msg_speed",
-                    sub_page=self.pages.page_performance,
-                )
-            )
-            rows.append(
-                compose.action(
-                    t("page_diagnostics"),
-                    None,
-                    icon="msg_info",
-                    sub_page=self.pages.page_diagnostics,
-                )
-            )
+            return self.pages.page_home()
         except Exception as error:
             state.note_error("settings build failed: %s" % error)
             _log.exception("settings build failed")
-            rows = [compose.info("Custom Extra Ayu", str(error), red=True)]
-        return rows
+            return [compose.info(self.plugin_name, str(error), red=True)]
 
     # -- install ------------------------------------------------------------
     def _install_attach(self) -> None:
@@ -232,69 +214,71 @@ class CustomExtraAyuPlugin(BasePlugin):
             _log.exception("attach installation failed")
 
     def _bind_file_picker(self) -> None:
-        """Watch the screen result callback to catch a file picked by the user."""
-        self._await_picked_file = False
         try:
-            activity = javabridge.cls("LaunchActivity")
-            if activity is None:
-                return
-            int_class = javabridge.find_class("int")
-            from android.content import Intent  # type: ignore
+            from hook_utils import get_method  # type: ignore
 
-            method = activity.getDeclaredMethod("onActivityResult", int_class, int_class, Intent)
-            method.setAccessible(True)
+            method = get_method("org.telegram.ui.LaunchActivity", "onActivityResult",
+                                "int", "int", "android.content.Intent")
+            if method is not None:
+                self._picker_unhook = self.hook_method(method, after=self._on_picker_result)
         except Exception as error:
             _log.debug("file picker hook unavailable: %s", error)
+
+    def _on_picker_result(self, param: Any) -> None:
+        pending = self._pending_pick
+        if pending is None or int(param.args[0]) != pending:
             return
+        self._pending_pick = None
+        if int(param.args[1]) != -1 or param.args[2] is None:
+            return
+        uri = param.args[2].getData()
+        if uri is None:
+            return
+        from client_utils import run_on_queue  # type: ignore
+        from android_utils import run_on_ui_thread  # type: ignore
 
-        plugin = self
-
-        def after(param: Any) -> None:
-            import_kind = getattr(plugin, "_await_import", None)
-            if import_kind:
-                plugin._await_import = None
-                try:
-                    data = param.args[2]
-                    uri = data.getData() if data is not None else None
-                except Exception:
-                    uri = None
-                if uri is not None:
-                    plugin.handle_import_uri(import_kind, uri)
-                return
-
-            if not getattr(plugin, "_await_picked_file", False):
-                return
-            try:
-                data = param.args[2]
-                if data is None:
+        generation = self._media_request
+        def copy() -> None:
+            path = files.copy_from_uri(uri, prefix="picked" if pending == PICK_MEDIA else "import")
+            def apply() -> None:
+                if generation != self._media_request:
                     return
-                uri = data.getData()
-                if uri is None:
-                    return
-            except Exception:
-                return
-            plugin._await_picked_file = False
-            try:
-                from client_utils import run_on_queue  # type: ignore
-            except Exception:
-                run_on_queue = None
-
-            def copy() -> None:
-                copied = files.copy_from_uri(uri, prefix="picked")
-                if not copied:
+                if not path:
                     bulletin_error(t("wallpaper_missing"))
-                    return
-                plugin._use_background_file(copied)
+                elif pending == PICK_MEDIA:
+                    self.use_cached_background(path)
+                elif pending == PICK_THEME:
+                    self._import_theme_file(path)
+                else:
+                    self._import_skin_file(path)
+            run_on_ui_thread(apply)
+        run_on_queue(copy)
 
-            if run_on_queue is not None:
-                run_on_queue(copy)
-            else:
-                copy()
-
+    def _open_picker(self, request: int) -> bool:
+        if self._picker_unhook is None:
+            return False
         try:
-            self._picker_unhook = self.hook_method(method, after=after)
+            from android.content import Intent  # type: ignore
+            from client_utils import get_last_fragment  # type: ignore
+
+            fragment = get_last_fragment()
+            activity = fragment.getParentActivity() if fragment is not None else None
+            if activity is None:
+                return False
+            intent = Intent(Intent.ACTION_GET_CONTENT)
+            intent.setType("*/*" if request == PICK_MEDIA else "application/json")
+            if request == PICK_MEDIA:
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, _media_mime_types())
+            intent.addCategory(Intent.CATEGORY_OPENABLE)
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            self._pending_pick = request
+            self._media_request += 1
+            activity.startActivityForResult(intent, request)
+            return True
         except Exception as error:
-            _log.debug("file picker hook failed: %s", error)
+            self._pending_pick = None
+            _log.debug("file picker failed: %s", error)
+            return False
 
     def _register_menu_items(self) -> None:
         specs = (
@@ -355,62 +339,34 @@ class CustomExtraAyuPlugin(BasePlugin):
 
     def on_url_entered(self, value: Any) -> None:
         url = str(value or "").strip()
-        self.prefs.set("wallpaper_url", url)
+        self._media_request += 1
         if not url:
+            self.prefs.set("wallpaper_url", "")
+            if self.prefs.text("wallpaper_source") == prefs_module.SOURCE_URL:
+                self.prefs.set("wallpaper_source", prefs_module.SOURCE_BUILTIN, reload_settings=True)
+                self.on_wallpaper_changed()
             return
-        self.prefs.set("wallpaper_source", prefs_module.SOURCE_URL)
-        self.reload_background()
-
-    def reload_background(self) -> None:
         from client_utils import run_on_queue  # type: ignore
+        from android_utils import run_on_ui_thread  # type: ignore
 
-        def work() -> None:
-            path, error = assets.refresh_source(self.prefs, force_download=True)
-            if error:
-                state.note_error(error)
-                bulletin_error(t("wallpaper_state_error", error=error))
-                return
-            files.prune_cache()
-            self.wallpaper.refresh()
-            bulletin_success(t("wallpaper_state_ok"))
-
-        try:
-            run_on_queue(work)
-        except Exception:
-            work()
+        generation = self._media_request
+        def download() -> None:
+            path, error = net.ensure_cached(url, force=True)
+            def finish() -> None:
+                if generation != self._media_request:
+                    return
+                if not path:
+                    state.note_error(error)
+                    bulletin_error(t("wallpaper_state_error", error=error))
+                    return
+                self.prefs.set("wallpaper_url", url)
+                self._select_media(prefs_module.SOURCE_URL, path)
+            run_on_ui_thread(finish)
+        run_on_queue(download)
 
     def pick_background_file(self) -> None:
-        """Open the system file manager for an image, GIF or video."""
-        opened = False
-        try:
-            from android.content import Intent  # type: ignore
-
-            activity = javabridge.application_context()
-            if activity is not None:
-                intent = Intent(Intent.ACTION_GET_CONTENT)
-                intent.setType("*/*")
-                intent.addCategory(Intent.CATEGORY_OPENABLE)
-                intent.putExtra(Intent.EXTRA_MIME_TYPES, _media_mime_types())
-                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                try:
-                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                except Exception:
-                    pass
-                self._await_picked_file = True
-                activity.startActivityForResult(intent, 4211)
-                opened = True
-        except Exception as error:
-            _log.debug("file picker failed: %s", error)
-
-        if not opened:
+        if not self._open_picker(PICK_MEDIA):
             self.scan_backgrounds_folder()
-
-    def on_file_picked(self, path_value: str) -> None:
-        """Called by the activity-result hook with the chosen file."""
-        if not path_value:
-            return
-        self._await_picked_file = False
-        self._use_background_file(path_value)
 
     def scan_backgrounds_folder(self) -> None:
         """Fallback chooser over files already dropped into the plugin folder."""
@@ -433,10 +389,26 @@ class CustomExtraAyuPlugin(BasePlugin):
         if not copied:
             bulletin_error(t("wallpaper_missing"))
             return
-        self.prefs.set("wallpaper_file", copied)
-        self.prefs.set("wallpaper_source", prefs_module.SOURCE_FILE)
+        self.use_cached_background(copied)
+
+    def use_cached_background(self, path: str) -> None:
+        self.prefs.set("wallpaper_file", path)
+        self._select_media(prefs_module.SOURCE_FILE, path)
+
+    def _select_media(self, source: str, path: str) -> None:
+        self._media_request += 1
+        kind = prefs_module.KIND_VIDEO if assets.is_video(path) else prefs_module.KIND_PARALLAX
+        self.prefs.set("wallpaper_kind", kind)
+        self.prefs.set("wallpaper_source", source, reload_settings=True)
         self.on_wallpaper_changed()
         bulletin_success(t("wallpaper_state_ok"))
+
+    def select_palette(self, name: str) -> None:
+        self._media_request += 1
+        self.prefs.set("wallpaper_builtin", name)
+        self.prefs.set("wallpaper_source", prefs_module.SOURCE_BUILTIN)
+        self.prefs.set("wallpaper_kind", prefs_module.KIND_GRADIENT, reload_settings=True)
+        self.on_wallpaper_changed()
 
     # -- theme callbacks ----------------------------------------------------
     def on_theme_changed(self) -> None:
@@ -451,12 +423,14 @@ class CustomExtraAyuPlugin(BasePlugin):
             return
         if not (0 <= position < len(themes)):
             return
-        item = themes[position]
-        self.prefs.set("theme_active", str(item.get("name")))
-        for field in ("accent", "out_bubble", "in_bubble", "header_color", "page_color"):
-            self.prefs.set("theme_" + field, str(item.get(field)))
-        self.prefs.set("theme_bubbles_alpha", int(item.get("bubbles_alpha", 100)))
+        self._select_theme(themes[position])
         self.apply_current_theme()
+
+    def _select_theme(self, item: Dict[str, Any]) -> None:
+        for field in ("accent", "out_bubble", "in_bubble", "header_color", "page_color"):
+            self.prefs.set("theme_" + field, str(item[field]))
+        self.prefs.set("theme_bubbles_alpha", int(item["bubbles_alpha"]))
+        self.prefs.set("theme_active", item["name"], reload_settings=True)
 
     def preview_theme(self, index: int) -> None:
         themes = themes_model.load_all()
@@ -468,23 +442,30 @@ class CustomExtraAyuPlugin(BasePlugin):
 
     def create_theme_from_current(self) -> None:
         snapshot = themes_model.read_current_look()
-        name = t("theme_new_name") + " " + str(int(state.hook_events) + 1)
-        item = themes_model.create(name, snapshot)
         themes = themes_model.load_all()
+        names = {item["name"] for item in themes}
+        prefix = t("theme_new_name")
+        number = 1
+        while "%s %d" % (prefix, number) in names:
+            number += 1
+        item = themes_model.create("%s %d" % (prefix, number), snapshot)
         themes.append(item)
         if themes_model.save_all(themes):
-            self.prefs.set("theme_active", name)
-            bulletin_success(t("theme_saved"))
+            self._select_theme(item)
+            bulletin_success(t("menu_theme_created"))
         else:
             bulletin_error("cannot write theme file")
 
     def apply_current_theme(self) -> None:
         item = self._current_theme_data()
-        if item is None:
-            bulletin_error(t("theme_list_empty"))
-            return
         applied = themes_model.apply(item)
         if applied:
+            active = self.prefs.text("theme_active")
+            if active:
+                saved = next((theme for theme in themes_model.load_all() if theme["name"] == active), {})
+                if any(saved.get(field) != value for field, value in item.items()):
+                    self.prefs.set("theme_active", "")
+            self.prefs.set("theme_custom_applied", True, reload_settings=True)
             bulletin_success(t("theme_saved"))
         else:
             bulletin_error(t("diag_fail"))
@@ -492,25 +473,22 @@ class CustomExtraAyuPlugin(BasePlugin):
 
     def reset_theme(self) -> None:
         theme.revert()
+        self.prefs.set("theme_custom_applied", False)
+        self.prefs.set("theme_active", "", reload_settings=True)
         bulletin_info(t("theme_reset_done"))
 
-    def delete_active_theme(self) -> None:
-        name = self.prefs.text("theme_active")
+    def delete_theme(self, name: str) -> None:
         themes = themes_model.load_all()
         index = themes_model.find_index(themes, name)
         if index < 0:
             return
-        themes = themes_model.remove(themes, index)
-        themes_model.save_all(themes)
-        self.prefs.set("theme_active", "")
-        bulletin_info(t("theme_deleted"))
+        if themes_model.save_all(themes_model.remove(themes, index)):
+            if self.prefs.text("theme_active") == name:
+                self.prefs.set("theme_active", "", reload_settings=True)
+            bulletin_info(t("theme_deleted"))
 
-    def _current_theme_data(self) -> Optional[Dict[str, Any]]:
+    def _current_theme_data(self) -> Dict[str, Any]:
         name = self.prefs.text("theme_active")
-        if name:
-            for item in themes_model.load_all():
-                if item.get("name") == name:
-                    return item
         return {
             "name": name or "custom",
             "accent": self.prefs.text("theme_accent"),
@@ -522,7 +500,7 @@ class CustomExtraAyuPlugin(BasePlugin):
         }
 
     def _reapply_theme(self) -> None:
-        if not self.prefs.text("theme_active"):
+        if not (self.prefs.text("theme_active") or self.prefs.bool("theme_custom_applied")):
             return
         try:
             item = self._current_theme_data()
@@ -571,43 +549,12 @@ class CustomExtraAyuPlugin(BasePlugin):
     # -- imports ------------------------------------------------------------
     def import_skin_archive(self) -> None:
         """Import a skin manifest (JSON) and copy its images next to it."""
-        self._open_import("skin")
+        if not self._open_picker(PICK_SKIN):
+            bulletin_error(t("menu_picker_error"))
 
     def import_theme_archive(self) -> None:
-        """Import a theme JSON file into the theme list."""
-        self._open_import("theme")
-
-    def _open_import(self, kind: str) -> None:
-        try:
-            from android.content import Intent  # type: ignore
-
-            context = javabridge.application_context()
-            if context is None:
-                bulletin_error("no activity")
-                return
-            intent = Intent(Intent.ACTION_GET_CONTENT)
-            intent.setType("application/json")
-            intent.addCategory(Intent.CATEGORY_OPENABLE)
-            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            try:
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            except Exception:
-                pass
-            self._await_import = kind
-            context.startActivityForResult(intent, 4212 if kind == "skin" else 4213)
-        except Exception:
-            _log.exception("import dialog failed")
-            bulletin_error("cannot open file picker")
-
-    def handle_import_uri(self, kind: str, uri: Any) -> None:
-        copied = files.copy_from_uri(uri, prefix="import")
-        if not copied:
-            bulletin_error(t("wallpaper_missing"))
-            return
-        if kind == "theme":
-            self._import_theme_file(copied)
-        else:
-            self._import_skin_file(copied)
+        if not self._open_picker(PICK_THEME):
+            bulletin_error(t("menu_picker_error"))
 
     def _import_theme_file(self, path_value: str) -> None:
         import json
